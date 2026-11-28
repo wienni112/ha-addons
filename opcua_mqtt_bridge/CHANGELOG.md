@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- Set an explicit Home Assistant base image default so Supervisor builds work
+  without an injected BUILD_FROM argument.
+
 ## 0.3.2
 
 - Restore command subscriptions after every MQTT connection, including broker updates.
