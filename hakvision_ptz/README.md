@@ -158,3 +158,17 @@ ist.
 
 DoubleU\
 https://github.com/wienni112
+# MQTT recovery (0.2.8)
+
+The service retries MQTT DNS/network failures at startup and reconnects after
+broker restarts, using a 1–10 second backoff. It restores command subscriptions
+on each connection and publishes `status/connection=online` after SUBACK.
+Retained commands delivered when subscribing are ignored to avoid replaying
+old camera movements. Live commands continue to work as before.
+
+The local smooth-stop watchdog remains active while MQTT is disconnected.
+This change does not add a Supervisor HTTP watchdog or camera connection retries.
+
+To test without a real camera, install `requirements.txt` and
+`tests/requirements.txt`, then run
+`python -m unittest discover -s hakvision_ptz/tests -v` from the repository root.
