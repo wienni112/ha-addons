@@ -23,7 +23,8 @@ from .security import (
 )
 from .tags import load_tags, tags_is_empty, write_yaml, merge_tags
 from .discovery import browse_export, export_to_tags
-from .mqtt_helpers import mqtt_connect_or_fail
+from .mqtt_runtime import MqttRuntime
+from .health import Health
 
 
 def _variant_for_type(value, t: str) -> ua.Variant:
@@ -70,8 +71,10 @@ class SubHandler:
         retain_states: bool,
         log: logging.Logger,
         on_status=None,
+        mqtt_runtime=None,
     ):
         self.mqtt = mqtt_client
+        self.runtime = mqtt_runtime
         self.prefix = topic_prefix.rstrip("/")
         self.qos = int(qos_state)
         self.retain = bool(retain_states)
@@ -101,7 +104,7 @@ class SubHandler:
             elif not isinstance(val, (str, bytes, bytearray, int, float)):
                 payload = str(val)
 
-            self.mqtt.publish(topic, payload, qos=self.qos, retain=self.retain)
+            self.runtime.publish_state(topic, payload)
             # --- rate limited meta publish ---
             now = asyncio.get_running_loop().time()
             if now - self._last_meta_ts >= 5.0:  # maximal alle 5 Sekunden
@@ -195,9 +198,6 @@ async def run_bridge_forever():
             mqtt_client.publish(normalize_topic(prefix, f"meta/{name}"), payload, qos=qos, retain=retain)
         except Exception:
             pass
-    
-    def _rc_to_int(rc) -> int:
-        return int(getattr(rc, "value", rc if rc is not None else -1))
 
     # Write map (wird bei OPCUA-Connect gefüllt; on_message greift darauf zu)
     write_nodes: Dict[str, Tuple[Any, str]] = {}
@@ -233,6 +233,8 @@ async def run_bridge_forever():
             async def do_write():
                 try:
                     async with write_lock:
+                        if not opc_online.is_set() or write_nodes.get(path) != (node, t):
+                            return
                         value = parse_payload(payload, t)
 
                         # DateTime: support ISO with Z
@@ -259,323 +261,286 @@ async def run_bridge_forever():
                 pending_write_tasks.add(task)
                 task.add_done_callback(lambda t: pending_write_tasks.discard(t))
 
-            # paho callbacks laufen im paho-thread -> ins asyncio loop schieben
-            loop.call_soon_threadsafe(_schedule_write)
+            _schedule_write()
 
         except Exception as e:
             log.error("MQTT on_message error: %s", e)
 
-    # MQTT runtime connect/disconnect
-    def on_connect_runtime(client, userdata, flags, reason_code, properties=None):
-        log.info("MQTT (re)connected rc=%s", _rc_to_int(reason_code))
-
-        # online nur wenn OPC online ist, sonst offline behalten
-        client.publish(
-            availability_topic,
-            "online" if opc_online.is_set() else "offline",
-            qos=1,
-            retain=True,
-        )
-
-        client.subscribe(normalize_topic(prefix, "#"), qos=qos_cmd)
-
-    def on_disconnect_runtime(client, userdata, disconnect_flags=None, reason_code=None, properties=None):
-        log.warning("MQTT disconnected flags=%s rc=%s", disconnect_flags, _rc_to_int(reason_code))
-        # Optional: availability auf offline setzen (aber Vorsicht: bei kurzen Glitches flackert HA)
-        # client.publish(availability_topic, "offline", qos=1, retain=True)
-
-    mqtt_client.on_connect = on_connect_runtime
-    mqtt_client.on_disconnect = on_disconnect_runtime
-    mqtt_client.on_message = on_message
-
-    mqtt_client.reconnect_delay_set(min_delay=1, max_delay=10)
+    runtime = MqttRuntime(mqtt_client, prefix, qos_cmd, qos_state, retain_states, opc_online, log)
+    mqtt_client.on_message = lambda c, u, msg: loop.call_soon_threadsafe(on_message, c, u, msg)
     mqtt_client.enable_logger(logging.getLogger("paho.mqtt.client"))
-
     mqtt_client.will_set(availability_topic, "offline", qos=1, retain=True)
+    health = Health(runtime)
+    health_server = await asyncio.start_server(health.handle, "0.0.0.0", 8099)
+    runtime.start(mqtt_cfg)
 
-    # Connect + wait for first CONNACK
-    await mqtt_connect_or_fail(mqtt_client, mqtt_cfg, log)
     async def heartbeat_loop():
         while not stop_event.is_set():
-            pub_meta("heartbeat_ts", datetime.datetime.utcnow().isoformat() + "Z", retain=True)
-            pub_meta("bridge_state", "running", retain=True)
+            runtime.heartbeat(datetime.datetime.utcnow().isoformat() + "Z")
             await asyncio.sleep(10)
 
     hb_task = asyncio.create_task(heartbeat_loop())
-    
-    # weil wir bereits verbunden sind (on_connect war schon), einmal sicherheitshalber:
-    mqtt_client.subscribe(normalize_topic(prefix, "#"), qos=qos_cmd)
 
     backoff = 1
     backoff_max = 30
     reconnect_count = 0
 
-    while True:
-        client: Optional[Client] = None
-        subscription = None
-
-        try:
-            reconnect_event.clear()
-            opc_cfg = opts["opcua"]
-            url = opc_cfg["url"]
-
-            security_policy = opc_cfg.get("security_policy", "None")
-            security_mode = opc_cfg.get("security_mode", "None")
-            username = opc_cfg.get("username") or ""
-            password = opc_cfg.get("password") or ""
-            publishing_interval_ms = int(opc_cfg.get("publishing_interval_ms", 200))
-            auto_trust_server = bool(opc_cfg.get("auto_trust_server", True))
-
-            pki = pki_paths("/data/pki")
-
-            client = Client(url)
-
-            host_actual = (socket.gethostname() or "ha-addon").strip()
-            uri_suffix = (opc_cfg.get("application_uri_suffix") or "OPCUA2MQTT").strip()
-            default_app_uri = f"urn:{host_actual}:HA:{uri_suffix}"
-
-            raw_app_uri = (opc_cfg.get("application_uri") or "").strip()
-            app_uri = raw_app_uri if raw_app_uri.lower().startswith("urn:") else default_app_uri
-
-            pol = map_security_policy(security_policy)
-            mode = map_security_mode(security_mode)
-
-            security_enabled = (getattr(pol, "__name__", "") != "SecurityPolicyNone") and (mode != ua.MessageSecurityMode.None_)
-
-            if security_enabled:
-                log.info("OPC UA requested security: policy=%s mode=%s", security_policy, security_mode)
-                log.info("OPC UA security_enabled=%s", security_enabled)
-                if not os.path.exists(pki["client_cert"]):
-                    raise FileNotFoundError(
-                        f"Client certificate missing: {pki['client_cert']}. Delete /data/pki and restart to regenerate."
-                    )
-                if not os.path.exists(pki["client_key"]):
-                    raise FileNotFoundError(
-                        f"Client private key missing: {pki['client_key']}. Delete /data/pki and restart to regenerate."
-                    )
-                if not cert_contains_uri(pki["client_cert"], app_uri):
-                    raise RuntimeError(
-                        f"Client certificate does not contain ApplicationUri '{app_uri}'. Delete /data/pki and restart."
-                    )
-            else:
-                log.warning("OPC UA security disabled (policy/mode None). Skipping cert checks.")
-
-            if hasattr(client, "set_application_uri"):
-                client.set_application_uri(app_uri)
-            else:
-                client.application_uri = app_uri
-
-            if username:
-                client.set_user(username)
-                client.set_password(password)
-
-            if not security_enabled:
-                log.warning("OPC UA security disabled (policy/mode None).")
-            else:
-                if (not auto_trust_server) and (not os.path.exists(pki["server_cert_path"])):
-                    raise FileNotFoundError(
-                        f"Strict trust enabled but server cert missing: {pki['server_cert_path']}"
-                    )
-
-                if auto_trust_server:
-                    log.warning("auto_trust_server=true: Server cert NOT pinned (TOFU-like).")
-                    await client.set_security(pol, certificate=pki["client_cert"], private_key=pki["client_key"])
-                else:
-                    log.info("Strict server cert pinning enabled: %s", pki["server_cert_path"])
-                    await client.set_security(
-                        pol,
-                        certificate=pki["client_cert"],
-                        private_key=pki["client_key"],
-                        server_certificate=pki["server_cert_path"],
-                    )
-
-            # Optional endpoint logging (independent of security)
-            if bool(opc_cfg.get("log_endpoints", False)):
-                tmp = Client(url)
-                try:
-                    eps = await tmp.connect_and_get_server_endpoints()
-                    for e in eps:
-                        log.info("Endpoint: mode=%s policy=%s", e.SecurityMode, e.SecurityPolicyUri)
-                finally:
-                    try:
-                        await tmp.disconnect()
-                    except Exception:
-                        pass
+    try:
+        while True:
+            client: Optional[Client] = None
+            subscription = None
 
             try:
-                await asyncio.wait_for(client.connect(), timeout=10)
-            except asyncio.TimeoutError as e:
-                log.warning("OPC UA connect timeout to %s -> retry", url)
-                raise RuntimeError("opc_connect_timeout") from e
-                
-            log.info("Connected to OPC UA: %s", url)
-            pub_meta("opc_state", "online", retain=True)
-            pub_meta("opc_last_ok_ts", datetime.datetime.utcnow().isoformat() + "Z", retain=True)
-            write_nodes.clear()
-            opc_online.set()
-            reconnect_event.clear()
-            mqtt_client.publish(availability_topic, "online", qos=1, retain=True)
+                reconnect_event.clear()
+                opc_cfg = opts["opcua"]
+                url = opc_cfg["url"]
 
-            # Auto export / merge
-            if need_export:
-                max_depth = int(browse_cfg.get("max_depth", 12))
-                namespace_filter = browse_cfg.get("namespace_filter", [3])
-                exclude_prefixes = browse_cfg.get("exclude_path_prefixes", ["Server/", "ServerStatus/"])
-                include_only_prefixes = browse_cfg.get("include_only_prefixes", ["DB", "DataBlocksGlobal"])
+                security_policy = opc_cfg.get("security_policy", "None")
+                security_mode = opc_cfg.get("security_mode", "None")
+                username = opc_cfg.get("username") or ""
+                password = opc_cfg.get("password") or ""
+                publishing_interval_ms = int(opc_cfg.get("publishing_interval_ms", 200))
+                auto_trust_server = bool(opc_cfg.get("auto_trust_server", True))
 
-                export = await browse_export(
-                    client=client,
-                    max_depth=max_depth,
-                    namespace_filter=namespace_filter,
-                    exclude_prefixes=exclude_prefixes,
-                    include_only_prefixes=include_only_prefixes,
-                    log=log,
-                )
+                pki = pki_paths("/data/pki")
 
-                Path(os.path.dirname(export_file)).mkdir(parents=True, exist_ok=True)
-                with open(export_file, "w", encoding="utf-8") as f:
-                    json.dump(export, f, ensure_ascii=False, indent=2)
+                client = Client(url)
 
-                generated = export_to_tags(export)
-                write_yaml(generated_tags_file, generated)
+                host_actual = (socket.gethostname() or "ha-addon").strip()
+                uri_suffix = (opc_cfg.get("application_uri_suffix") or "OPCUA2MQTT").strip()
+                default_app_uri = f"urn:{host_actual}:HA:{uri_suffix}"
 
-                if merge_into:
-                    merged = merge_tags(existing_tags, generated)
-                    write_yaml(tags_file, merged)
-                    existing_tags = merged
+                raw_app_uri = (opc_cfg.get("application_uri") or "").strip()
+                app_uri = raw_app_uri if raw_app_uri.lower().startswith("urn:") else default_app_uri
 
-                log.info(
-                    "Auto-export completed. export=%s generated=%s merge_into=%s",
-                    export_file,
-                    generated_tags_file,
-                    tags_file if merge_into else "(disabled)",
-                )
-                need_export = False
+                pol = map_security_policy(security_policy)
+                mode = map_security_mode(security_mode)
 
-            tags = load_tags(tags_file)
+                security_enabled = (getattr(pol, "__name__", "") != "SecurityPolicyNone") and (mode != ua.MessageSecurityMode.None_)
 
-            def _on_sub_status(_status):
-                nonlocal reconnect_count
-                reconnect_count += 1
-                pub_meta("reconnect_count", str(reconnect_count), retain=True)
+                if security_enabled:
+                    log.info("OPC UA requested security: policy=%s mode=%s", security_policy, security_mode)
+                    log.info("OPC UA security_enabled=%s", security_enabled)
+                    if not os.path.exists(pki["client_cert"]):
+                        raise FileNotFoundError(
+                            f"Client certificate missing: {pki['client_cert']}. Delete /data/pki and restart to regenerate."
+                        )
+                    if not os.path.exists(pki["client_key"]):
+                        raise FileNotFoundError(
+                            f"Client private key missing: {pki['client_key']}. Delete /data/pki and restart to regenerate."
+                        )
+                    if not cert_contains_uri(pki["client_cert"], app_uri):
+                        raise RuntimeError(
+                            f"Client certificate does not contain ApplicationUri '{app_uri}'. Delete /data/pki and restart."
+                        )
+                else:
+                    log.warning("OPC UA security disabled (policy/mode None). Skipping cert checks.")
+
+                if hasattr(client, "set_application_uri"):
+                    client.set_application_uri(app_uri)
+                else:
+                    client.application_uri = app_uri
+
+                if username:
+                    client.set_user(username)
+                    client.set_password(password)
+
+                if not security_enabled:
+                    log.warning("OPC UA security disabled (policy/mode None).")
+                else:
+                    if (not auto_trust_server) and (not os.path.exists(pki["server_cert_path"])):
+                        raise FileNotFoundError(
+                            f"Strict trust enabled but server cert missing: {pki['server_cert_path']}"
+                        )
+
+                    if auto_trust_server:
+                        log.warning("auto_trust_server=true: Server cert NOT pinned (TOFU-like).")
+                        await client.set_security(pol, certificate=pki["client_cert"], private_key=pki["client_key"])
+                    else:
+                        log.info("Strict server cert pinning enabled: %s", pki["server_cert_path"])
+                        await client.set_security(
+                            pol,
+                            certificate=pki["client_cert"],
+                            private_key=pki["client_key"],
+                            server_certificate=pki["server_cert_path"],
+                        )
+
+                # Optional endpoint logging (independent of security)
+                if bool(opc_cfg.get("log_endpoints", False)):
+                    tmp = Client(url)
+                    try:
+                        eps = await tmp.connect_and_get_server_endpoints()
+                        for e in eps:
+                            log.info("Endpoint: mode=%s policy=%s", e.SecurityMode, e.SecurityPolicyUri)
+                    finally:
+                        try:
+                            await tmp.disconnect()
+                        except Exception:
+                            pass
+
+                try:
+                    await asyncio.wait_for(client.connect(), timeout=10)
+                except asyncio.TimeoutError as e:
+                    log.warning("OPC UA connect timeout to %s -> retry", url)
+                    raise RuntimeError("opc_connect_timeout") from e
+
+                log.info("Connected to OPC UA: %s", url)
+                pub_meta("opc_state", "online", retain=True)
+                pub_meta("opc_last_ok_ts", datetime.datetime.utcnow().isoformat() + "Z", retain=True)
+                write_nodes.clear()
+                reconnect_event.clear()
+
+                # Auto export / merge
+                if need_export:
+                    max_depth = int(browse_cfg.get("max_depth", 12))
+                    namespace_filter = browse_cfg.get("namespace_filter", [3])
+                    exclude_prefixes = browse_cfg.get("exclude_path_prefixes", ["Server/", "ServerStatus/"])
+                    include_only_prefixes = browse_cfg.get("include_only_prefixes", ["DB", "DataBlocksGlobal"])
+
+                    export = await browse_export(
+                        client=client,
+                        max_depth=max_depth,
+                        namespace_filter=namespace_filter,
+                        exclude_prefixes=exclude_prefixes,
+                        include_only_prefixes=include_only_prefixes,
+                        log=log,
+                    )
+
+                    Path(os.path.dirname(export_file)).mkdir(parents=True, exist_ok=True)
+                    with open(export_file, "w", encoding="utf-8") as f:
+                        json.dump(export, f, ensure_ascii=False, indent=2)
+
+                    generated = export_to_tags(export)
+                    write_yaml(generated_tags_file, generated)
+
+                    if merge_into:
+                        merged = merge_tags(existing_tags, generated)
+                        write_yaml(tags_file, merged)
+                        existing_tags = merged
+
+                    log.info(
+                        "Auto-export completed. export=%s generated=%s merge_into=%s",
+                        export_file,
+                        generated_tags_file,
+                        tags_file if merge_into else "(disabled)",
+                    )
+                    need_export = False
+
+                tags = load_tags(tags_file)
+
+                def _on_sub_status(_status):
+                    nonlocal reconnect_count
+                    reconnect_count += 1
+                    pub_meta("reconnect_count", str(reconnect_count), retain=True)
+                    opc_online.clear()
+                    write_nodes.clear()  # <- neu
+
+                    for t in list(pending_write_tasks):
+                        t.cancel()
+                    pending_write_tasks.clear()
+
+                    mqtt_client.publish(availability_topic, "offline", qos=1, retain=True)
+                    pub_meta("opc_state", "offline", retain=True)
+                    pub_meta("reconnect_reason", str(_status), retain=True)
+                    reconnect_event.set()
+
+                handler = SubHandler(mqtt_client, prefix, qos_state, retain_states, log, on_status=_on_sub_status, mqtt_runtime=runtime)
+
+                subscription = await client.create_subscription(publishing_interval_ms, handler)
+
+                # Subscribe read
+                for tag in tags.get("read", []):
+                    path = tag["path"]
+                    nodeid = tag["node"]
+                    node = client.get_node(ua.NodeId.from_string(nodeid))
+                    handler.nodeid_to_path[node.nodeid.to_string()] = path
+                    await subscription.subscribe_data_change(node)
+
+                # Subscribe rw + prepare write map
+                for tag in tags.get("rw", []):
+                    path = tag["path"]
+                    nodeid = tag["node"]
+                    t = tag.get("type", "float")
+                    node = client.get_node(ua.NodeId.from_string(nodeid))
+                    handler.nodeid_to_path[node.nodeid.to_string()] = path
+                    write_nodes[path] = (node, t)
+                    await subscription.subscribe_data_change(node)
+
+                log.info("Subscribed read=%d, rw=%d", len(tags.get("read", [])), len(tags.get("rw", [])))
+
+                opc_online.set()
+                health.opc_ok()
+                runtime.publish_availability()
+                backoff = 1
+                while not stop_event.is_set() and not reconnect_event.is_set():
+                    # A stable value is normal: probe the server, not data-change frequency.
+                    await asyncio.wait_for(client.nodes.server_state.read_value(), timeout=5)
+                    health.opc_ok()
+                    pub_meta("opc_last_ok_ts", datetime.datetime.utcnow().isoformat() + "Z")
+                    await asyncio.sleep(10)
+
+                if reconnect_event.is_set():
+                    log.warning("Reconnect requested (subscription status change).")
+                    raise RuntimeError("reconnect_requested")
+
+                log.info("Stop signal received, shutting down...")
+                break
+
+            except Exception as e:
+                if str(e) == "reconnect_requested":
+                    log.warning("Reconnect loop triggered.")
+                elif str(e) == "opc_connect_timeout":
+                    log.warning("OPC connect timeout -> retrying")
+                    reconnect_count += 1
+                    pub_meta("reconnect_count", str(reconnect_count), retain=True)
+                    pub_meta("reconnect_reason", "opc_connect_timeout", retain=True)
+                else:
+                    log.exception("Bridge error")
+                    pub_meta("reconnect_reason", f"error:{type(e).__name__}", retain=True)
+
                 opc_online.clear()
-                write_nodes.clear()  # <- neu
-
+                write_nodes.clear()
                 for t in list(pending_write_tasks):
                     t.cancel()
                 pending_write_tasks.clear()
 
+                try:
+                    if subscription is not None:
+                        await asyncio.wait_for(subscription.delete(), timeout=5)
+                except Exception:
+                    pass
+
+                try:
+                    if client is not None:
+                        await asyncio.wait_for(client.disconnect(), timeout=5)
+                except Exception:
+                    pass
+
                 mqtt_client.publish(availability_topic, "offline", qos=1, retain=True)
-                pub_meta("opc_state", "offline", retain=True)
-                pub_meta("reconnect_reason", str(_status), retain=True)
-                reconnect_event.set()
+                if stop_event.is_set():
+                    break
 
-            handler = SubHandler(mqtt_client, prefix, qos_state, retain_states, log, on_status=_on_sub_status)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, backoff_max)
 
-            subscription = await client.create_subscription(publishing_interval_ms, handler)
-
-            # Subscribe read
-            for tag in tags.get("read", []):
-                path = tag["path"]
-                nodeid = tag["node"]
-                node = client.get_node(ua.NodeId.from_string(nodeid))
-                handler.nodeid_to_path[node.nodeid.to_string()] = path
-                await subscription.subscribe_data_change(node)
-
-            # Subscribe rw + prepare write map
-            for tag in tags.get("rw", []):
-                path = tag["path"]
-                nodeid = tag["node"]
-                t = tag.get("type", "float")
-                node = client.get_node(ua.NodeId.from_string(nodeid))
-                handler.nodeid_to_path[node.nodeid.to_string()] = path
-                write_nodes[path] = (node, t)
-                await subscription.subscribe_data_change(node)
-
-            log.info("Subscribed read=%d, rw=%d", len(tags.get("read", [])), len(tags.get("rw", [])))
-
-            backoff = 1
-            while not stop_event.is_set() and not reconnect_event.is_set():
-                await asyncio.sleep(1)
-
-            if reconnect_event.is_set():
-                log.warning("Reconnect requested (subscription status change).")
-                raise RuntimeError("reconnect_requested")
-
-            # ---> STOP: sauber runterfahren
-            log.info("Stop signal received, shutting down...")
-            opc_online.clear()
-            write_nodes.clear()
-            for t in list(pending_write_tasks):
-                t.cancel()
-            pending_write_tasks.clear()
-
-            try:
-                if subscription is not None:
-                    await subscription.delete()
-            except Exception:
-                pass
-
-            try:
-                if client is not None:
-                    await client.disconnect()
-            except Exception:
-                pass
-
-            mqtt_client.publish(availability_topic, "offline", qos=1, retain=True)
-            # 2️⃣ Kurz warten damit Publish rausgeht
-            await asyncio.sleep(0.2)
-
-            # 3️⃣ Disconnect sauber anstoßen
-            try:
-                mqtt_client.disconnect()
-            except Exception:
-                pass
-
-            # 4️⃣ Loop stoppen (Thread beenden)
-            mqtt_client.loop_stop()
-
-            # 5️⃣ Heartbeat Task sauber beenden
-            hb_task.cancel()
-            try:
-                await hb_task
-            except asyncio.CancelledError:
-                pass
-            break
-
-        except Exception as e:
-            if str(e) == "reconnect_requested":
-                log.warning("Reconnect loop triggered.")
-            elif str(e) == "opc_connect_timeout":
-                log.warning("OPC connect timeout -> retrying")
-                reconnect_count += 1
-                pub_meta("reconnect_count", str(reconnect_count), retain=True)
-                pub_meta("reconnect_reason", "opc_connect_timeout", retain=True)
-            else:
-                log.exception("Bridge error")
-                pub_meta("reconnect_reason", f"error:{type(e).__name__}", retain=True)
-                
-            opc_online.clear()
-            write_nodes.clear()
-            for t in list(pending_write_tasks):
-                t.cancel()
-            pending_write_tasks.clear()
-
-            try:
-                if subscription is not None:
-                    await subscription.delete()
-            except Exception:
-                pass
-
-            try:
-                if client is not None:
-                    await client.disconnect()
-            except Exception:
-                pass
-
-            mqtt_client.publish(availability_topic, "offline", qos=1, retain=True)
-            if stop_event.is_set():
-                break
-
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, backoff_max)
+    finally:
+        opc_online.clear()
+        write_nodes.clear()
+        for task in list(pending_write_tasks):
+            task.cancel()
+        await asyncio.gather(*pending_write_tasks, return_exceptions=True)
+        for cleanup in (subscription.delete if subscription is not None else None,
+                        client.disconnect if client is not None else None):
+            if cleanup is not None:
+                try:
+                    await asyncio.wait_for(cleanup(), timeout=5)
+                except Exception:
+                    pass
+        mqtt_client.publish(availability_topic, "offline", qos=1, retain=True)
+        await asyncio.sleep(0.2)
+        hb_task.cancel()
+        await asyncio.gather(hb_task, return_exceptions=True)
+        health_server.close()
+        await health_server.wait_closed()
+        mqtt_client.disconnect()
+        await asyncio.to_thread(mqtt_client.loop_stop)
