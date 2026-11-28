@@ -137,6 +137,35 @@ Certificate-based security can be added in future versions.
 
 ------------------------------------------------------------------------
 
+## Recovery and watchdog (0.3.2)
+
+MQTT retries automatically with a delay of 1–10 seconds, including when the broker
+is unavailable at startup. Every successful connection restores the command
+subscription, waits for SUBACK, replays the latest cached tag values, and updates
+availability. Only the latest value per tag is cached; missed intermediate values
+are not a history. Retained commands delivered on subscription are ignored.
+
+Enable **Watchdog** on the Home Assistant add-on page. The Supervisor checks
+`http://[HOST]:8099/health` inside the add-on network; no host port is exposed.
+The check allows 120 seconds for startup or connection recovery. It then returns
+HTTP 503 if MQTT QoS 1 heartbeats are not acknowledged or OPC UA probes stop
+succeeding. A blocked asyncio loop also prevents the endpoint from responding.
+The Supervisor determines the actual restart timing. A prolonged broker or SPS
+outage can therefore cause repeated watchdog restarts until the dependency returns.
+
+OPC UA is probed every 10 seconds with a 5-second request timeout. Unchanged tag
+values alone never trigger a restart. The endpoint checks connectivity/progress;
+it cannot prove the correctness of every individual OPC UA monitored item.
+
+Stopping only Home Assistant Core leaves the bridge running while MQTT and the SPS
+remain available. After a broker restart, the bridge restores MQTT operation
+without requiring an add-on restart. Availability stays offline until OPC UA setup
+and the MQTT command subscription have completed.
+
+Tests (Python 3.11+): install `app/requirements.txt` and `tests/requirements.txt`,
+then run `python -m unittest discover -s opcua_mqtt_bridge/tests -v` from the
+repository root. Tests use local MQTT and OPC UA servers, not production devices.
+
 ## 🛠 Roadmap
 
 -   OPC UA auto-browse generator

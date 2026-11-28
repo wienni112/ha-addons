@@ -1,7 +1,7 @@
 name: "OPC UA ↔ MQTT Bridge (Subscriptions)"
 slug: "opcua_mqtt_bridge"
 description: "High speed bidirectional OPC UA to MQTT bridge using UA Subscriptions"
-version: "0.3.1"
+version: "0.3.2"
 arch:
   - amd64
   - aarch64
@@ -11,6 +11,7 @@ arch:
 startup: services
 boot: auto
 init: false
+watchdog: "http://[HOST]:8099/health"
 
 services:
   - mqtt:need
